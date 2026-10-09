@@ -19,7 +19,7 @@ import re
 import sqlite3
 import threading
 import time
-import queue
+import uuid
 import urllib.parse
 from datetime import timedelta
 from typing import Any, Dict, List, Optional
@@ -108,12 +108,13 @@ OBSERVATION_SPACING_TARGET_DEGREES = OBSERVATION_SPACING_TARGET_FRACTION * 360.0
 WRITE_LOCK = threading.RLock()
 
 # Background provisional fitting keeps slow Raspberry Pi CPUs from making users
-# wait after submitting an observation. One worker processes provisional fit jobs
-# sequentially. The reviewed model remains the default public model.
-PROVISIONAL_FIT_QUEUE: "queue.Queue[tuple[int, int, str]]" = queue.Queue()
+# wait after submitting an observation. SQLite serializes fit claims across API
+# processes. The reviewed model remains the default public model.
 PROVISIONAL_JOB_LOCK = threading.RLock()
-PROVISIONAL_JOB_STATE: Dict[int, Dict[str, Any]] = {}
-PROVISIONAL_WORKER_STARTED = False
+PROVISIONAL_WORKER_THREAD: Optional[threading.Thread] = None
+FIT_JOB_LEASE_SECONDS = 300
+FIT_JOB_HEARTBEAT_SECONDS = 15
+FIT_JOB_WAKEUP = threading.Event()
 RACE_CACHE_REFRESH_LOCK = threading.RLock()
 RACE_CACHE_REFRESH_WORKER_STARTED = False
 
@@ -125,7 +126,7 @@ ALLOWED_FEEDBACK_STATUS = {"new", "seen", "planned", "done", "closed"}
 
 app = FastAPI(
     title="Elite Dangerous Day/Night Calculator API",
-    version="0.226",
+    version="0.227",
     description="Local-first API for systems, bodies, observations, fitting and prediction.",
 )
 
@@ -548,6 +549,9 @@ def ensure_runtime_migrations(con: sqlite3.Connection) -> None:
         con.execute("ALTER TABLE background_fit_jobs ADD COLUMN force_refit INTEGER NOT NULL DEFAULT 0")
     if "requested_by" not in job_cols:
         con.execute("ALTER TABLE background_fit_jobs ADD COLUMN requested_by TEXT")
+    for column in ("worker_token", "heartbeat_at_utc", "input_fingerprint"):
+        if column not in job_cols:
+            con.execute(f"ALTER TABLE background_fit_jobs ADD COLUMN {column} TEXT")
     con.execute("CREATE INDEX IF NOT EXISTS idx_background_fit_jobs_body_created ON background_fit_jobs(body_id, requested_at_utc DESC)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_background_fit_jobs_status ON background_fit_jobs(status)")
     con.execute("CREATE INDEX IF NOT EXISTS idx_background_fit_jobs_body_mode_status ON background_fit_jobs(body_id, fit_mode, status)")
@@ -1798,12 +1802,21 @@ def _store_observation_automation_decision(
 
 
 def current_provisional_settings(con: sqlite3.Connection, body_id: int) -> Dict[str, Any]:
-    """Reuse reviewed-model settings for provisional background fits."""
+    """Reuse the latest requested/model settings for provisional fits."""
+    pending = con.execute("""
+        SELECT use_heading, time_weighting, time_half_life_hours
+          FROM background_fit_jobs WHERE body_id = ? AND fit_mode = 'provisional'
+           AND status IN ('queued', 'running') ORDER BY id DESC LIMIT 1
+    """, (body_id,)).fetchone()
+    if pending is not None:
+        return {"use_heading": bool(pending["use_heading"]),
+                "time_weighting": bool(pending["time_weighting"]),
+                "time_half_life_hours": float(pending["time_half_life_hours"])}
     fit = con.execute(
         """
         SELECT use_heading, time_weighting
           FROM fits
-         WHERE body_id = ? AND fit_mode = 'approved' AND is_active = 1 AND fit_status = 'ok'
+         WHERE body_id = ? AND is_active = 1 AND fit_status = 'ok'
          ORDER BY id DESC LIMIT 1
         """,
         (body_id,),
@@ -1867,6 +1880,7 @@ def approved_sun_observation_count(con: sqlite3.Connection, body_id: int) -> int
 
 
 def create_background_job_row(
+    con: sqlite3.Connection,
     body_id: int,
     reason: str,
     *,
@@ -1877,6 +1891,7 @@ def create_background_job_row(
     include_unreviewed: bool = True,
     force_refit: bool = False,
     actor: str = "api",
+    input_fingerprint: Optional[str] = None,
 ) -> int:
     """Create a background fit job row and audit it.
 
@@ -1884,79 +1899,55 @@ def create_background_job_row(
     HTTP request returns quickly and the single background worker does the fit.
     """
     fit_mode = "provisional" if include_unreviewed else "approved"
-    with WRITE_LOCK:
-        con = connect_write()
-        try:
-            now = dbmod.utc_now()
-            cur = con.execute(
-                """
-                INSERT INTO background_fit_jobs(
-                    body_id, fit_mode, status, reason, requested_at_utc,
-                    use_heading, time_weighting, time_half_life_hours,
-                    include_unreviewed, force_refit, requested_by
-                ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    body_id,
-                    fit_mode,
-                    reason,
-                    now,
-                    1 if use_heading else 0,
-                    1 if time_weighting else 0,
-                    float(time_half_life_hours),
-                    1 if include_unreviewed else 0,
-                    1 if force_refit else 0,
-                    actor,
-                ),
-            )
-            job_id = int(cur.lastrowid)
-            insert_audit(
-                con,
-                "background_fit_job",
-                job_id,
-                "queue_fit",
-                None,
-                {
-                    "body_id": body_id,
-                    "reason": reason,
-                    "fit_mode": fit_mode,
-                    "use_heading": bool(use_heading),
-                    "time_weighting": bool(time_weighting),
-                    "time_half_life_hours": float(time_half_life_hours),
-                    "include_unreviewed": bool(include_unreviewed),
-                    "force_refit": bool(force_refit),
-                },
-                actor,
-            )
-            con.commit()
-            return job_id
-        finally:
-            con.close()
+    now = dbmod.utc_now()
+    cur = con.execute(
+        """
+        INSERT INTO background_fit_jobs(
+            body_id, fit_mode, status, reason, requested_at_utc,
+            use_heading, time_weighting, time_half_life_hours,
+            include_unreviewed, force_refit, requested_by, input_fingerprint
+        ) VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (body_id, fit_mode, reason, now, int(use_heading), int(time_weighting),
+         float(time_half_life_hours), int(include_unreviewed), int(force_refit), actor, input_fingerprint),
+    )
+    job_id = int(cur.lastrowid)
+    insert_audit(con, "background_fit_job", job_id, "queue_fit", None, {
+        "body_id": body_id, "reason": reason, "fit_mode": fit_mode,
+        "use_heading": bool(use_heading), "time_weighting": bool(time_weighting),
+        "time_half_life_hours": float(time_half_life_hours),
+        "include_unreviewed": bool(include_unreviewed), "force_refit": bool(force_refit),
+    }, actor)
+    return job_id
 
 
-def update_background_job(job_id: int, status: str, fit_id: Optional[int] = None, error: Optional[str] = None, started: bool = False, finished: bool = False) -> None:
+def update_background_job(job_id: int, status: str, fit_id: Optional[int] = None, error: Optional[str] = None, *, worker_token: str) -> None:
     with WRITE_LOCK:
         con = connect_write()
         try:
             parts = ["status = ?"]
             params: List[Any] = [status]
-            if started:
-                parts.append("started_at_utc = ?")
-                params.append(dbmod.utc_now())
-            if finished:
-                parts.append("finished_at_utc = ?")
-                params.append(dbmod.utc_now())
+            parts.extend(["finished_at_utc = ?", "heartbeat_at_utc = ?", "worker_token = NULL"])
+            params.extend([dbmod.utc_now(), dbmod.utc_now()])
             if fit_id is not None:
                 parts.append("fit_id = ?")
                 params.append(fit_id)
             if error is not None:
                 parts.append("error = ?")
                 params.append(error[:2000])
-            params.append(job_id)
-            con.execute(f"UPDATE background_fit_jobs SET {', '.join(parts)} WHERE id = ?", params)
+            params.extend([job_id, worker_token])
+            con.execute(f"UPDATE background_fit_jobs SET {', '.join(parts)} WHERE id = ? AND status = 'running' AND worker_token = ?", params)
             con.commit()
         finally:
             con.close()
+
+
+def background_fit_input_fingerprint(con: sqlite3.Connection, body: sqlite3.Row,
+                                     include_unreviewed: bool, use_heading: bool,
+                                     time_weighting: bool, time_half_life_hours: float) -> str:
+    return dbmod.observation_fingerprint_for_body(
+        con, int(body["id"]), include_unreviewed, use_heading, time_weighting, time_half_life_hours,
+    ) + ":" + str(body["illumination_source_star_name"] or "") + ":" + str(body["updated_at_utc"])
 
 
 def enqueue_fit_job(
@@ -1970,41 +1961,54 @@ def enqueue_fit_job(
     reason: str = "manual_refit",
     actor: str = "api",
 ) -> Dict[str, Any]:
-    """Queue one serialized fit job for a body.
-
-    If a fit for the same body/mode is already queued or running, request a
-    rerun instead of starting a second parallel fit. This keeps Raspberry Pi CPU
-    load predictable and avoids overlapping SQLite writes.
-    """
+    """Persist and coalesce fit requests across all API processes."""
     fit_mode = "provisional" if include_unreviewed else "approved"
-    with PROVISIONAL_JOB_LOCK:
-        key = body_id if fit_mode == "provisional" else -body_id
-        state = PROVISIONAL_JOB_STATE.get(key)
-        if state and state.get("state") in {"queued", "running"}:
-            state["rerun_requested"] = True
-            return {
-                "queued": False,
-                "reason": "already_queued",
-                "body_id": body_id,
-                "fit_mode": fit_mode,
-                "job_state": state.get("state"),
-                "job_id": state.get("job_id"),
-                "rerun_requested": True,
-            }
-        job_id = create_background_job_row(
-            body_id,
-            reason,
-            fit_mode=fit_mode,
-            use_heading=use_heading,
-            time_weighting=time_weighting,
-            time_half_life_hours=time_half_life_hours,
-            include_unreviewed=include_unreviewed,
-            force_refit=force_refit,
-            actor=actor,
-        )
-        PROVISIONAL_JOB_STATE[key] = {"state": "queued", "job_id": job_id, "rerun_requested": False, "last_error": None, "fit_mode": fit_mode}
-        PROVISIONAL_FIT_QUEUE.put((body_id, job_id, reason))
-        return {"queued": True, "reason": reason, "body_id": body_id, "fit_mode": fit_mode, "job_id": job_id}
+    with WRITE_LOCK:
+        con = connect_write()
+        try:
+            body = get_body_row_or_404(con, body_id)
+            fingerprint = background_fit_input_fingerprint(
+                con, body, include_unreviewed, use_heading, time_weighting, time_half_life_hours,
+            )
+            queued = con.execute("SELECT * FROM background_fit_jobs WHERE body_id = ? AND fit_mode = ? AND status = 'queued' ORDER BY id DESC LIMIT 1", (body_id, fit_mode)).fetchone()
+            running = con.execute("SELECT * FROM background_fit_jobs WHERE body_id = ? AND fit_mode = ? AND status = 'running' ORDER BY id DESC LIMIT 1", (body_id, fit_mode)).fetchone()
+            if queued is not None:
+                job_id = int(queued["id"])
+                if reason != "auto_prepare_on_status_check":
+                    con.execute("""
+                        UPDATE background_fit_jobs SET use_heading = ?, time_weighting = ?,
+                            time_half_life_hours = ?, force_refit = ?, input_fingerprint = ?,
+                            reason = ?, requested_by = ? WHERE id = ?
+                    """, (int(use_heading), int(time_weighting), float(time_half_life_hours),
+                          int(force_refit or queued["force_refit"]), fingerprint, reason, actor, job_id))
+                con.commit()
+                FIT_JOB_WAKEUP.set()
+                return {"queued": False, "reason": "already_queued", "body_id": body_id,
+                        "fit_mode": fit_mode, "job_id": job_id, "job_state": "queued",
+                        "rerun_requested": running is not None}
+            same_running_inputs = running is not None and (
+                running["input_fingerprint"] == fingerprint
+                and bool(running["use_heading"]) == bool(use_heading)
+                and bool(running["time_weighting"]) == bool(time_weighting)
+                and float(running["time_half_life_hours"]) == float(time_half_life_hours)
+            )
+            if same_running_inputs and not force_refit:
+                con.commit()
+                return {"queued": False, "reason": "already_queued", "body_id": body_id,
+                        "fit_mode": fit_mode, "job_id": int(running["id"]),
+                        "job_state": "running", "rerun_requested": False}
+            job_id = create_background_job_row(
+                con, body_id, reason, fit_mode=fit_mode, use_heading=use_heading,
+                time_weighting=time_weighting, time_half_life_hours=time_half_life_hours,
+                include_unreviewed=include_unreviewed, force_refit=force_refit,
+                actor=actor, input_fingerprint=fingerprint,
+            )
+            con.commit()
+        finally:
+            con.close()
+    FIT_JOB_WAKEUP.set()
+    return {"queued": True, "reason": reason, "body_id": body_id,
+            "fit_mode": fit_mode, "job_id": job_id, "rerun_requested": running is not None}
 
 
 def enqueue_provisional_fit(body_id: int, reason: str = "observation_submitted") -> Dict[str, Any]:
@@ -2091,81 +2095,133 @@ def load_background_job(job_id: int) -> Dict[str, Any]:
         con.close()
 
 
+def claim_background_fit_job() -> Optional[Dict[str, Any]]:
+    """Atomically recover abandoned requests and claim one job across processes."""
+    with WRITE_LOCK:
+        con = connect_write()
+        try:
+            now = dbmod.utc_now()
+            cutoff = model.format_utc(model.parse_utc(now) - timedelta(seconds=FIT_JOB_LEASE_SECONDS))
+            con.execute("""
+                UPDATE background_fit_jobs
+                   SET status = 'queued', worker_token = NULL, started_at_utc = NULL,
+                       heartbeat_at_utc = NULL
+                 WHERE status = 'running'
+                   AND COALESCE(heartbeat_at_utc, started_at_utc, requested_at_utc) < ?
+            """, (cutoff,))
+            # Old requests must not replace models produced by newer requests.
+            con.execute("""
+                UPDATE background_fit_jobs AS old
+                   SET status = 'superseded', finished_at_utc = ?,
+                       error = 'Replaced by a newer fit request.'
+                 WHERE old.status = 'queued' AND EXISTS (
+                     SELECT 1 FROM background_fit_jobs newer
+                      WHERE newer.body_id = old.body_id AND newer.fit_mode = old.fit_mode
+                        AND newer.id > old.id AND newer.status IN ('queued', 'done')
+                 )
+            """, (now,))
+            running = con.execute("SELECT 1 FROM background_fit_jobs WHERE status = 'running' LIMIT 1").fetchone()
+            if running:
+                con.commit()
+                return None
+            row = con.execute("""
+                SELECT j.*, b.name AS body_name, s.name AS system_name
+                  FROM background_fit_jobs j
+                  JOIN bodies b ON b.id = j.body_id
+                  JOIN systems s ON s.id = b.system_id
+                 WHERE j.status = 'queued' ORDER BY j.id LIMIT 1
+            """).fetchone()
+            if row is None:
+                con.commit()
+                return None
+            token = uuid.uuid4().hex
+            fingerprint = background_fit_input_fingerprint(
+                con, get_body_row_or_404(con, int(row["body_id"])),
+                bool(row["include_unreviewed"]), bool(row["use_heading"]),
+                bool(row["time_weighting"]), float(row["time_half_life_hours"]),
+            )
+            con.execute("""
+                UPDATE background_fit_jobs SET status = 'running', started_at_utc = ?,
+                    heartbeat_at_utc = ?, worker_token = ?, input_fingerprint = ?, error = NULL
+                 WHERE id = ? AND status = 'queued'
+            """, (now, now, token, fingerprint, row["id"]))
+            con.commit()
+            job = row_to_dict(row)
+            job.update(status="running", started_at_utc=now, heartbeat_at_utc=now, worker_token=token, input_fingerprint=fingerprint)
+            return job
+        finally:
+            con.close()
+
+
+def heartbeat_background_fit_job(job_id: int, worker_token: str) -> bool:
+    with WRITE_LOCK:
+        con = connect_write()
+        try:
+            cur = con.execute("""
+                UPDATE background_fit_jobs SET heartbeat_at_utc = ?
+                 WHERE id = ? AND status = 'running' AND worker_token = ?
+            """, (dbmod.utc_now(), job_id, worker_token))
+            con.commit()
+            return cur.rowcount == 1
+        finally:
+            con.close()
+
+
+def run_background_fit_job(job: Dict[str, Any]) -> None:
+    job_id, token = int(job["id"]), str(job["worker_token"])
+    stopped = threading.Event()
+
+    def heartbeat() -> None:
+        while not stopped.wait(FIT_JOB_HEARTBEAT_SECONDS):
+            try:
+                if not heartbeat_background_fit_job(job_id, token):
+                    return
+            except Exception as exc:
+                print(f"Fit job {job_id} heartbeat failed: {exc}")
+
+    pulse = threading.Thread(target=heartbeat, name=f"fit-job-{job_id}-heartbeat", daemon=True)
+    pulse.start()
+    try:
+        try:
+            fit_id = dbmod.fit_body(
+                DB_PATH, str(job["system_name"]), str(job["body_name"]),
+                bool(job.get("use_heading")), bool(job.get("time_weighting")),
+                float(job.get("time_half_life_hours") or 24.0),
+                include_unreviewed=bool(job.get("include_unreviewed")),
+                force_refit=bool(job.get("force_refit")),
+                background_job_id=job_id,
+                background_worker_token=token,
+            )
+        except Exception as exc:
+            update_background_job(job_id, "failed", error=str(exc), worker_token=token)
+        else:
+            update_background_job(job_id, "done", fit_id=int(fit_id), worker_token=token)
+    finally:
+        stopped.set()
+        pulse.join()
+
+
 def provisional_fit_worker() -> None:
     while True:
-        body_id, job_id, reason = PROVISIONAL_FIT_QUEUE.get()
         try:
-            while True:
-                job = load_background_job(job_id)
-                include_unreviewed = bool(job.get("include_unreviewed"))
-                fit_mode = "provisional" if include_unreviewed else "approved"
-                state_key = body_id if fit_mode == "provisional" else -body_id
-                with PROVISIONAL_JOB_LOCK:
-                    PROVISIONAL_JOB_STATE[state_key] = {"state": "running", "job_id": job_id, "rerun_requested": False, "last_error": None, "fit_mode": fit_mode}
-                update_background_job(job_id, "running", started=True)
-                try:
-                    fit_id = dbmod.fit_body(
-                        DB_PATH,
-                        str(job["system_name"]),
-                        str(job["body_name"]),
-                        bool(job.get("use_heading")),
-                        bool(job.get("time_weighting")),
-                        float(job.get("time_half_life_hours") or 24.0),
-                        include_unreviewed=include_unreviewed,
-                        force_refit=bool(job.get("force_refit")),
-                    )
-                    update_background_job(job_id, "done", fit_id=int(fit_id), finished=True)
-                    with PROVISIONAL_JOB_LOCK:
-                        rerun = bool(PROVISIONAL_JOB_STATE.get(state_key, {}).get("rerun_requested"))
-                    if rerun:
-                        job_id = create_background_job_row(
-                            body_id,
-                            "rerun_after_new_request",
-                            fit_mode=fit_mode,
-                            use_heading=bool(job.get("use_heading")),
-                            time_weighting=bool(job.get("time_weighting")),
-                            time_half_life_hours=float(job.get("time_half_life_hours") or 24.0),
-                            include_unreviewed=include_unreviewed,
-                            force_refit=True,
-                            actor=str(job.get("requested_by") or "api"),
-                        )
-                        continue
-                    with PROVISIONAL_JOB_LOCK:
-                        PROVISIONAL_JOB_STATE[state_key] = {"state": "idle", "job_id": job_id, "rerun_requested": False, "last_error": None, "fit_mode": fit_mode}
-                    break
-                except Exception as exc:
-                    err = str(exc)
-                    update_background_job(job_id, "failed", error=err, finished=True)
-                    with PROVISIONAL_JOB_LOCK:
-                        rerun = bool(PROVISIONAL_JOB_STATE.get(state_key, {}).get("rerun_requested"))
-                    if rerun:
-                        job_id = create_background_job_row(
-                            body_id,
-                            "rerun_after_failed_job",
-                            fit_mode=fit_mode,
-                            use_heading=bool(job.get("use_heading")),
-                            time_weighting=bool(job.get("time_weighting")),
-                            time_half_life_hours=float(job.get("time_half_life_hours") or 24.0),
-                            include_unreviewed=include_unreviewed,
-                            force_refit=True,
-                            actor=str(job.get("requested_by") or "api"),
-                        )
-                        continue
-                    with PROVISIONAL_JOB_LOCK:
-                        PROVISIONAL_JOB_STATE[state_key] = {"state": "failed", "job_id": job_id, "rerun_requested": False, "last_error": err, "fit_mode": fit_mode}
-                    break
-        finally:
-            PROVISIONAL_FIT_QUEUE.task_done()
+            job = claim_background_fit_job()
+            if job is not None:
+                run_background_fit_job(job)
+                continue
+        except Exception as exc:
+            # A temporary database error must not permanently stop the queue.
+            print(f"Background fit worker failed: {exc}")
+        FIT_JOB_WAKEUP.wait(1.0)
+        FIT_JOB_WAKEUP.clear()
 
 
 def start_provisional_fit_worker() -> None:
-    global PROVISIONAL_WORKER_STARTED
+    global PROVISIONAL_WORKER_THREAD
     with PROVISIONAL_JOB_LOCK:
-        if PROVISIONAL_WORKER_STARTED:
+        if PROVISIONAL_WORKER_THREAD is not None and PROVISIONAL_WORKER_THREAD.is_alive():
             return
-        t = threading.Thread(target=provisional_fit_worker, name="provisional-fit-worker", daemon=True)
-        t.start()
-        PROVISIONAL_WORKER_STARTED = True
+        PROVISIONAL_WORKER_THREAD = threading.Thread(target=provisional_fit_worker, name="provisional-fit-worker", daemon=True)
+        PROVISIONAL_WORKER_THREAD.start()
 
 
 def schema_meta_get(con: sqlite3.Connection, key: str) -> Optional[str]:
@@ -2416,7 +2472,7 @@ def start_race_cache_daily_refresh_worker() -> None:
 def root() -> Dict[str, Any]:
     return {
         "name": "Elite Dangerous Day/Night Calculator API",
-        "version": "0.226",
+        "version": "0.227",
         "db_path": DB_PATH,
         "docs": "/docs",
     }
@@ -3037,8 +3093,12 @@ def get_provisional_status(body_id: int, auto_enqueue: bool = False) -> Dict[str
         finally:
             con.close()
 
-    with PROVISIONAL_JOB_LOCK:
-        memory_state = dict(PROVISIONAL_JOB_STATE.get(body_id, {}))
+    # Keep the response field compatible, but derive it from the shared queue.
+    memory_state = {} if latest_job is None else {
+        "state": "idle" if latest_job["status"] in {"done", "superseded"} else latest_job["status"],
+        "job_id": int(latest_job["id"]), "last_error": latest_job["error"],
+        "fit_mode": "provisional", "rerun_requested": False,
+    }
 
     return {
         "body_id": body_id,

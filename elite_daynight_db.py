@@ -1645,6 +1645,9 @@ def fit_body(
     time_half_life_hours: float = 24.0,
     include_unreviewed: bool = False,
     force_refit: bool = False,
+    *,
+    background_job_id: Optional[int] = None,
+    background_worker_token: Optional[str] = None,
 ) -> int:
     """Fit and store either the reviewed or provisional model.
 
@@ -1657,6 +1660,29 @@ def fit_body(
     force_refit=True.
     """
     con = sqlite_connect(db_path)
+    try:
+        return _fit_body_with_connection(
+            con, system_name, body_name, use_heading, time_weighting,
+            time_half_life_hours, include_unreviewed, force_refit,
+            background_job_id=background_job_id, background_worker_token=background_worker_token,
+        )
+    finally:
+        con.close()
+
+
+def _fit_body_with_connection(
+    con: sqlite3.Connection,
+    system_name: str,
+    body_name: str,
+    use_heading: bool,
+    time_weighting: bool,
+    time_half_life_hours: float,
+    include_unreviewed: bool,
+    force_refit: bool,
+    *,
+    background_job_id: Optional[int],
+    background_worker_token: Optional[str],
+) -> int:
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     ensure_illumination_columns(con)
@@ -1683,7 +1709,6 @@ def fit_body(
             (body_pk, fingerprint),
         ).fetchone()
         if cached:
-            con.close()
             return int(cached["id"])
 
     obs_pairs = observations_for_body(con, body_pk, include_unreviewed=include_unreviewed)
@@ -1703,6 +1728,14 @@ def fit_body(
     report = model.make_report(fitted, system, calibration_path=report_label)
     now = utc_now()
     begin_write_transaction(con)
+    if background_job_id is not None:
+        owned = con.execute(
+            "SELECT 1 FROM background_fit_jobs WHERE id = ? AND status = 'running' AND worker_token = ?",
+            (background_job_id, background_worker_token),
+        ).fetchone()
+        if owned is None:
+            con.rollback()
+            raise ValueError("Background fit lease expired; result was not saved")
     con.execute("UPDATE fits SET is_active = 0 WHERE body_id = ? AND fit_mode = ?", (body_pk, fit_mode))
     cur = con.execute(
         """
@@ -1729,7 +1762,7 @@ def fit_body(
     cleaned = cleanup_old_fits(con, body_pk)
     con.execute("INSERT INTO audit_log(entity_type, entity_id, action, new_json, created_at_utc) VALUES (?, ?, ?, ?, ?)",
                 ("fit", fit_id, "fit_body", json_dumps({"body": body_name, "observations": len(observations), "score": fitted.score, "fit_mode": fit_mode, "include_unreviewed": include_unreviewed, "old_fits_cleaned": cleaned, "force_refit": force_refit}), now))
-    con.commit(); con.close()
+    con.commit()
     return fit_id
 
 

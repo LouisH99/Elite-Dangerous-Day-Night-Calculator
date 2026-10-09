@@ -20,7 +20,7 @@ CREATE TABLE background_fit_jobs (
             finished_at_utc TEXT,
             fit_id INTEGER REFERENCES fits(id) ON DELETE SET NULL,
             error TEXT
-        , use_heading INTEGER NOT NULL DEFAULT 0, time_weighting INTEGER NOT NULL DEFAULT 0, time_half_life_hours REAL NOT NULL DEFAULT 24.0, include_unreviewed INTEGER NOT NULL DEFAULT 1, force_refit INTEGER NOT NULL DEFAULT 0, requested_by TEXT);;
+        , use_heading INTEGER NOT NULL DEFAULT 0, time_weighting INTEGER NOT NULL DEFAULT 0, time_half_life_hours REAL NOT NULL DEFAULT 24.0, include_unreviewed INTEGER NOT NULL DEFAULT 1, force_refit INTEGER NOT NULL DEFAULT 0, requested_by TEXT, worker_token TEXT, heartbeat_at_utc TEXT, input_fingerprint TEXT);;
 CREATE TABLE bodies (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             system_id INTEGER NOT NULL REFERENCES systems(id) ON DELETE CASCADE,

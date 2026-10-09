@@ -1,3 +1,11 @@
+## V0.227
+
+- Made background fitting use a persistent SQLite queue shared across API processes.
+- Recover interrupted fits after their worker heartbeat expires; close obsolete queued requests as superseded.
+- Coalesce repeated requests and preserve the latest requested fitting settings without status polling triggering extra fits.
+- Prevent expired workers from saving models or completing another worker's job, and close database connections when fitting fails.
+- Added queue regression tests and a read-only model/observation diagnostic command.
+
 ## V0.226
 
 - Disabled the legacy full prediction JSON cache by default with `ELITE_DAYNIGHT_PREDICTION_CACHE_ENABLED=0`.

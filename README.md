@@ -1,12 +1,12 @@
 # Elite Dangerous Day/Night Calculator
 
-Current package version: **V0.226**.
+Current package version: **V0.227**.
 
 A community tool for predicting local daylight, sunrise, sunset, and sun elevation on planets and moons in **Elite Dangerous**.
 
 The project lets players add systems/bodies, submit sun observations, review submitted data, fit a prediction model, and use saved Points of Interest (POIs) to quickly check local light conditions.
 
-> **Project status:** early community tool, currently around `V0.226`.
+> **Project status:** early community tool, currently around `V0.227`.
 >
 > **Transparency note:** this is a **vibe-coded / AI-assisted project**. A large part of the design, code structure, debugging, and documentation was created with help from ChatGPT. The model, outputs, and implementation should be treated as experimental and should be validated with real observations.
 
@@ -302,6 +302,34 @@ It uses only reviewed/approved observations and is the normal public prediction.
 Optional model using approved observations plus unreviewed observations.
 
 It is useful when new data was added but has not been checked yet. The site marks it clearly as provisional. Provisional fits are cached, so they do not need to be refitted if no observation data changed.
+
+### Background fitting and recovery
+
+Fit requests are stored in `background_fit_jobs`. API processes share this queue
+and atomically claim one background fit at a time. Repeated status checks reuse
+the same request. If new observations or fitting settings arrive while a fit is
+running, one following request keeps the latest settings.
+
+The worker updates its heartbeat every 15 seconds. A request can be recovered
+after five minutes without a heartbeat. Older requests already replaced by a
+newer queued or completed request are marked `superseded`, so they cannot keep
+the model page refreshing indefinitely. Temporary database errors do not stop
+the worker permanently.
+
+After installing this update, restart all private API processes. Existing
+abandoned requests are recovered automatically; manual database edits are not
+needed. Continue using the supplied single-worker API launch scripts.
+
+To inspect a body without modifying its database:
+
+```powershell
+.\venv\Scripts\python.exe -B diagnostics\analyze_body_fit.py --db path\to\elite_daynight.db --body-id 357 --compare --leave-one-out --output fit_analysis.json
+```
+
+The command checks both sun geometry modes, compares elevation and heading,
+and fits each subset with one observation omitted. Its output can identify
+inconsistencies, but cannot establish which measurement is wrong when the
+remaining observations also disagree with the model.
 
 ---
 
